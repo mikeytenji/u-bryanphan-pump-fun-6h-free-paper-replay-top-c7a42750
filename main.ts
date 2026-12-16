@@ -1,40 +1,48 @@
-// Reserve-boundary ladder for the pump.fun six-hour paper replay.
+// Ladder di batas reserve untuk replay kertas pump.fun enam jam.
 //
-// Wire shape, in short: the harness opens with a hello carrying the
-// bankroll, the caps and the fee schedule. After that it streams one
-// batch per slot; every batch holds that slot's curve events, the
-// marks for coins we hold, and the fills of orders sent earlier. We
-// answer each batch with the orders decided on that slot, and those
-// orders fill a couple of slots later. Decisions only ever use data
-// already delivered, and nothing reads a clock or a random source,
-// so the same stream always produces the same orders.
+// Protokolnya ringkas: harness membuka sesi dengan hello berisi
+// bankroll awal, batas-batas order, dan jadwal fee. Sesudah itu
+// datang satu batch per slot; isinya event kurva slot tersebut,
+// mark untuk koin yang sedang dipegang, serta fill dari order yang
+// dikirim sebelumnya. Jawaban kita untuk tiap batch adalah daftar
+// order yang diputuskan pada slot itu, dan order tersebut baru
+// ter-fill beberapa slot kemudian. Keputusan hanya memakai data
+// yang sudah diterima, tanpa membaca jam dinding maupun sumber
+// acak, sehingga stream yang sama selalu menghasilkan order yang
+// sama persis.
 //
-// Trading idea, built for a brand-new six-hour window rather than
-// for the published dev sample:
-//   * Entry ("seed") goes to very young curves that have already
-//     pulled in a meaningful real SOL reserve through a handful of
-//     distinct buyers, with the creator barely buying and never
-//     selling. That shape is an organic launch with real supply
-//     behind it: not a bundled rug, and not a late top either.
-//   * Size then concentrates. Every batch we add again at (nearly)
-//     the full per-batch reserve cap, mostly into the held curve
-//     whose recorded reserve is largest, once it has confirmed for
-//     a few dozen slots. A position may grow to a large share of
-//     current equity, so banked profit compounds into later ladders
-//     instead of sitting idle.
-//   * Weak seeds are cut fast: no several-fold reserve growth inside
-//     the progress window, a collapse from the recorded peak, or a
-//     long silence all trigger an exit. Exits are sliced so the
-//     proceeds of each slice stay inside the real reserve it fills
-//     against; one oversized sell would simply be refused.
-//   * Winners pay out the same way in reverse: once the recorded
-//     reserve is high (or the curve's real token side is drained),
-//     we skim a micro-chunk every batch, clamped to the reserve,
-//     banking profit while a core position rides toward completion.
-//   * If the main ladder touches too few coins, small probe round
-//     trips on liquid curves keep the distinct-coin guardrail fed,
-//     paced across the window, and a little cash is always held
-//     back so transaction fees never strand an exit.
+// Gagasan tradingnya dirancang untuk jendela enam jam yang benar-
+// benar baru, bukan untuk meniru sampel dev yang diterbitkan:
+//   * Pintu masuk ("seed") hanya dibuka untuk kurva yang masih
+//     sangat muda tetapi sudah mengumpulkan reserve SOL riil yang
+//     berarti lewat sejumlah pembeli berbeda, sementara creator
+//     hampir tidak membeli dan tidak pernah menjual. Pola itu
+//     menandakan peluncuran organik dengan pasokan riil di
+//     belakangnya: bukan rug terbundel, dan bukan pula puncak
+//     yang sudah terlambat untuk dimasuki.
+//   * Ukuran posisi kemudian dipusatkan. Hampir tiap batch kita
+//     menambah lagi mendekati cap reserve per batch, terutama ke
+//     kurva pegangan yang reserve tercatatnya paling dalam,
+//     setelah ia terkonfirmasi selama beberapa puluh slot. Satu
+//     posisi boleh tumbuh menjadi porsi besar dari ekuitas saat
+//     ini, jadi profit yang sudah dibank-kan ikut berputar ke
+//     ladder berikutnya alih-alih menganggur sebagai kas.
+//   * Seed yang lemah dipotong cepat: reserve yang tidak tumbuh
+//     berlipat di dalam jendela progres, kejatuhan dari puncak
+//     tercatat, atau keheningan yang panjang, semuanya memicu
+//     keluar. Exit dipotong menjadi irisan agar hasil tiap
+//     irisan tetap berada di dalam reserve riil tempat ia fill;
+//     satu sell yang kelewat besar akan ditolak begitu saja.
+//   * Pemenang membayar dengan cara yang sama tetapi terbalik:
+//     begitu reserve tercatat sudah tinggi (atau sisi token riil
+//     kurva sudah terkuras), kita menyendok potongan mikro tiap
+//     batch, dijepit ke reserve, membank-kan profit selagi posisi
+//     inti tetap menunggangi kurva menuju completion.
+//   * Bila ladder utama menyentuh terlalu sedikit koin, probe
+//     pulang-pergi kecil di kurva likuid menjaga guardrail jumlah
+//     koin berbeda tetap terpenuhi, dipacing sepanjang jendela,
+//     dan sedikit kas selalu disisihkan agar fee transaksi tidak
+//     pernah membuat exit terdampar.
 
 import { runBot } from './vendor/makefun-bot.ts';
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
@@ -72,41 +80,140 @@ export interface Knobs {
   probePaceSecs: number;
 }
 
+// Nilai knob final. Setiap angka di bawah ini adalah hasil tuning
+// yang sudah terukur; refactor tidak boleh menggeser satu pun,
+// karena urutan keputusan dan aritmetika sizing bergantung padanya.
 export const TUNED: Knobs = {
+  // Seed hanya untuk kurva berumur paling tua segini (slot).
   seedMaxAge: 50,
+  // Reserve riil minimum agar seed dianggap punya pasokan nyata.
   seedMinReserve: 16,
+  // Di atas reserve ini kurva sudah terlalu jauh untuk seed baru.
   seedMaxReserve: 45,
+  // Jumlah pembeli berbeda minimum di belakang reserve seed.
   seedMinBuyers: 1,
+  // Terlalu banyak pembeli berarti momen awal sudah lewat.
   seedMaxBuyers: 10,
+  // Creator yang membeli lebih dari ini ditolak sebagai seed.
   seedMaxDevBuy: 0.3,
+  // Porsi cap per batch yang dipakai untuk order seed pertama.
   seedCapShare: 0.5,
+  // Jeda minimum antar-add pada ladder yang sama (slot).
   addEverySlots: 1,
+  // Porsi cap per batch yang dipakai tiap kali menambah posisi.
   addCapShare: 0.9,
+  // Umur ladder minimum sebelum add pertama boleh dilakukan.
   addMinAge: 25,
+  // Reserve harus tetap di atas kelipatan ini dari reserve seed.
   addReserveMult: 1,
+  // Follower hanya ditambah bila puncaknya masih segar segini.
   addPeakWindow: 250,
+  // Harga di atas kelipatan ini dari harga awal menghentikan add.
   addMaxPriceMult: 20,
+  // Porsi ekuitas maksimum untuk ladder pemimpin (reserve terdalam).
   leaderShare: 1.0,
+  // Porsi ekuitas maksimum untuk ladder pengikut.
   followerShare: 0.2,
+  // Plafon eksposur total terhadap ekuitas saat ini.
   exposureShare: 0.99,
+  // Kas yang selalu disisihkan agar fee exit tidak terdampar.
   cashBuffer: 0.05,
+  // Batas umur untuk membuktikan pertumbuhan reserve seed.
   progressAge: 850,
+  // Kelipatan pertumbuhan reserve yang wajib dicapai dalam batas itu.
   progressMult: 2.5,
+  // Jatuh ke porsi ini dari puncak tercatat berarti cut.
   peakDropShare: 0.5,
+  // Porsi token yang disendok tiap chunk harvest.
   skimShare: 0.015,
+  // Reserve tercatat yang membuka mode harvest.
   skimReserve: 55,
+  // Jumlah chunk harvest yang boleh dikirim dalam satu batch.
   skimChunks: 1,
+  // Satu berarti ladder boleh add lagi di batch yang sama usai skim.
   skimAndAdd: 0,
+  // Umur pegangan maksimum sebelum exit paksa.
   maxHoldSlots: 30000,
+  // Keheningan trade selama ini memicu exit karena stale.
   staleSlots: 3000,
+  // Jumlah ladder yang boleh berjalan bersamaan.
   maxLadders: 5,
+  // Ukuran SOL tiap probe pulang-pergi penjaga guardrail.
   probeSol: 0.02,
+  // Target koin berbeda yang dijaga oleh pacing probe.
   probeCoins: 26,
+  // Rentang detik pacing probe sepanjang jendela replay.
   probePaceSecs: 14400,
 };
 
 const LAMPORTS = 1000000000;
 const CURVE_FEE_SHARE = 0.0125;
+
+// Jepit irisan sell ke reserve riil kurva. Kurva menolak sell yang
+// meminta SOL melebihi yang benar-benar ia pegang, jadi hasil tiap
+// irisan dibatasi ke 85 persen reserve riil sebelum order dikirim.
+// Di bawah ambang hasil minimum, irisan dianggap tidak layak kirim
+// dan dikembalikan sebagai nol agar pemanggil melewatinya.
+function reserveClampedSlice(
+  tokenAmount: string,
+  share: number,
+  virtualQuoteSol: number | null,
+  virtualTokens: number,
+  realReserveSol: number,
+): bigint {
+  const tokens = BigInt(tokenAmount);
+  let slice = share >= 1 ? tokens : (tokens * BigInt(Math.round(share * 10000))) / 10000n;
+  if (virtualQuoteSol !== null) {
+    const proceedsCap = realReserveSol * 0.85;
+    if (proceedsCap < 0.005) return 0n;
+    if (virtualQuoteSol > proceedsCap && proceedsCap > 0) {
+      const maxTokens = Math.floor((proceedsCap * virtualTokens) / (virtualQuoteSol - proceedsCap));
+      if (slice > BigInt(maxTokens)) slice = BigInt(maxTokens);
+    }
+  }
+  return slice;
+}
+
+// Skor kualitas seed dalam bentuk gerbang boolean: kurva harus
+// muda, reserve-nya berada di pita yang dicari, pembeli berbedanya
+// cukup tetapi tidak kebanyakan, dan creator tidak ikut membeli
+// besar apalagi menjual. Semua syarat harus lolos bersamaan.
+function seedQualityOk(
+  ageSlots: number,
+  reserveSol: number,
+  distinctBuyers: number,
+  creatorBoughtSol: number,
+  creatorSold: boolean,
+  k: Knobs,
+): boolean {
+  if (ageSlots > k.seedMaxAge) return false;
+  if (reserveSol < k.seedMinReserve || reserveSol > k.seedMaxReserve) return false;
+  if (distinctBuyers < k.seedMinBuyers || distinctBuyers > k.seedMaxBuyers) return false;
+  if (creatorBoughtSol > k.seedMaxDevBuy || creatorSold) return false;
+  return true;
+}
+
+// Ukuran belanja yang benar-benar boleh dikirim: keinginan sizing
+// dipotong oleh kas bebas setelah menyisihkan fee transaksi dan
+// buffer kas, persis seperti aturan sizing semula.
+function spendableAmount(wanted: number, freeCashSol: number, txFeeSol: number, bufferSol: number): number {
+  const ceiling = freeCashSol - txFeeSol - bufferSol;
+  return wanted > ceiling ? ceiling : wanted;
+}
+
+// Cek staleness ladder: kurva yang sudah lama tidak bertrade dan
+// ladder-nya sendiri sudah cukup berumur dianggap kehilangan
+// momentum, sehingga layak ditinggalkan.
+function ladderWentQuiet(slotNow: number, lastTradeSlot: number, openedSlot: number, staleSlots: number): boolean {
+  return slotNow - lastTradeSlot > staleSlots && slotNow - openedSlot > 500;
+}
+
+// Porsi irisan untuk exit penuh versus harvest: exit meminta
+// seluruh bag (porsi satu), harvest hanya menyendok porsi mikro
+// yang diatur knob skim.
+function exitSliceShare(leaving: boolean, k: Knobs): number {
+  return leaving ? 1 : k.skimShare;
+}
 
 interface Track {
   bornSlot: number | null;
@@ -210,20 +317,22 @@ export function buildBot(k: Knobs = TUNED): Bot {
       const txFee = Number(state.txFeeLamports()) / LAMPORTS;
       const cash = Number(state.cash) / LAMPORTS;
 
-      // Equity marks every held coin at what the curve would pay for
-      // the whole bag right now, fees included; sizing keys off it.
-      let equity = cash;
-      for (const [mint, pos] of state.positions) {
-        const mark = marks.get(mint);
-        if (mark === undefined) continue;
-        const tokens = Number(pos.token_amount);
-        const gross =
-          (tokens * Number(mark.virtual_quote_reserves)) /
-          (Number(mark.virtual_token_reserves) + tokens) /
+      // Ekuitas menilai tiap koin pegangan pada harga yang akan
+      // dibayar kurva untuk seluruh bag saat ini juga, sudah
+      // termasuk fee; seluruh sizing berpatokan pada angka ini.
+      let equitySol = cash;
+      for (const [heldMint, heldPos] of state.positions) {
+        const heldMark = marks.get(heldMint);
+        if (heldMark === undefined) continue;
+        const heldTokens = Number(heldPos.token_amount);
+        const grossProceeds =
+          (heldTokens * Number(heldMark.virtual_quote_reserves)) /
+          (Number(heldMark.virtual_token_reserves) + heldTokens) /
           LAMPORTS;
-        equity += Math.max(0, gross * (1 - CURVE_FEE_SHARE) - txFee);
+        equitySol += Math.max(0, grossProceeds * (1 - CURVE_FEE_SHARE) - txFee);
       }
-      if (equity <= 0) equity = Math.max(cash, 0.000001);
+      if (equitySol <= 0) equitySol = Math.max(cash, 0.000001);
+      const equity = equitySol;
 
       let freeCash = Number(state.freeCashLamports()) / LAMPORTS;
       let deployed = 0;
@@ -234,30 +343,26 @@ export function buildBot(k: Knobs = TUNED): Bot {
         if (pending.order.side === 'buy') deployed += Number(pending.order.quote_lamports) / LAMPORTS;
       }
 
-      // Largest sell slice (by token count) whose proceeds stay
-      // within 85% of the real reserve: the curve refuses a sell
-      // that asks for more SOL than it really holds, so every exit
-      // and every skim is cut to fit before it is sent.
+      // Irisan sell terbesar (menurut jumlah token) yang hasilnya
+      // tetap di dalam 85 persen reserve riil: kurva menolak sell
+      // yang meminta SOL melebihi pegangannya, jadi setiap exit
+      // dan setiap skim dipotong agar muat sebelum dikirim.
+      // Perhitungan jepitnya sendiri tinggal di helper di atas;
+      // di sini kita hanya menerjemahkan mark menjadi angka SOL.
       const fittedSlice = (mint: Pubkey, tokenAmount: string, share: number): bigint => {
-        const tokens = BigInt(tokenAmount);
-        let slice = share >= 1 ? tokens : (tokens * BigInt(Math.round(share * 10000))) / 10000n;
-        const mark = marks.get(mint);
-        if (mark !== undefined) {
-          const virtualQuote = Number(mark.virtual_quote_reserves) / LAMPORTS;
-          const virtualTokens = Number(mark.virtual_token_reserves);
-          const realReserve = Number(mark.real_quote_reserves) / LAMPORTS;
-          const proceedsCap = realReserve * 0.85;
-          if (proceedsCap < 0.005) return 0n;
-          if (virtualQuote > proceedsCap && proceedsCap > 0) {
-            const maxTokens = Math.floor((proceedsCap * virtualTokens) / (virtualQuote - proceedsCap));
-            if (slice > BigInt(maxTokens)) slice = BigInt(maxTokens);
-          }
+        const sliceMark = marks.get(mint);
+        if (sliceMark === undefined) {
+          return reserveClampedSlice(tokenAmount, share, null, 0, 0);
         }
-        return slice;
+        const virtualQuoteSol = Number(sliceMark.virtual_quote_reserves) / LAMPORTS;
+        const virtualTokenCount = Number(sliceMark.virtual_token_reserves);
+        const realReserveSol = Number(sliceMark.real_quote_reserves) / LAMPORTS;
+        return reserveClampedSlice(tokenAmount, share, virtualQuoteSol, virtualTokenCount, realReserveSol);
       };
 
-      // The leader is the held curve with the deepest recorded
-      // reserve; it gets the big share of equity, followers less.
+      // Pemimpin adalah kurva pegangan dengan reserve tercatat
+      // terdalam; ia menerima porsi ekuitas besar, pengikut lebih
+      // kecil, supaya ukuran terkonsentrasi di kurva terkuat.
       let leader: Pubkey | null = null;
       let leaderReserve = -1;
       for (const mint of ladders.keys()) {
@@ -283,34 +388,40 @@ export function buildBot(k: Knobs = TUNED): Bot {
         // the curve is in its endgame, so neither cut nor cap adds.
         const endgame = mark !== undefined && BigInt(mark.real_token_reserves) === 0n && cost > 0.05;
 
+        // Empat alasan cut, dicek dengan urutan yang sama seperti
+        // semula: gagal progres, runtuh dari puncak, kelewat lama
+        // dipegang, atau kurva menjadi sunyi terlalu lama.
         let leaving = ladder.leaving;
-        if (!leaving && !endgame && slot - ladder.openedSlot > k.progressAge && t.reserveNow < ladder.seedReserve * k.progressMult) leaving = true;
-        if (!leaving && !endgame && t.reservePeak > ladder.seedReserve * 2 && t.reserveNow < t.reservePeak * k.peakDropShare) leaving = true;
+        const failedProgress = slot - ladder.openedSlot > k.progressAge && t.reserveNow < ladder.seedReserve * k.progressMult;
+        if (!leaving && !endgame && failedProgress) leaving = true;
+        const collapsedFromPeak = t.reservePeak > ladder.seedReserve * 2 && t.reserveNow < t.reservePeak * k.peakDropShare;
+        if (!leaving && !endgame && collapsedFromPeak) leaving = true;
         if (!leaving && slot - ladder.openedSlot > k.maxHoldSlots) leaving = true;
-        if (!leaving && !endgame && slot - t.lastTradeSlot > k.staleSlots && slot - ladder.openedSlot > 500) leaving = true;
+        if (!leaving && !endgame && ladderWentQuiet(slot, t.lastTradeSlot, ladder.openedSlot, k.staleSlots)) leaving = true;
         if (leaving) {
           ladder.leaving = true;
           if (orders.length < orderCap) {
-            const slice = fittedSlice(mint, pos.token_amount, 1);
-            if (slice > 0n) orders.push({ side: 'sell', mint, token_amount: slice, max_slippage_bps: 10000 });
+            const exitSlice = fittedSlice(mint, pos.token_amount, exitSliceShare(true, k));
+            if (exitSlice > 0n) orders.push({ side: 'sell', mint, token_amount: exitSlice, max_slippage_bps: 10000 });
           }
           continue;
         }
 
         if ((endgame || t.reserveNow >= k.skimReserve) && orders.length < orderCap) {
-          // Several micro-chunks can ride in one reply: they fill in
-          // order against the same reserve boundary, so the harvest
-          // rate is not capped at one slice per slot. Optionally the
-          // ladder also adds back in the same reply, recycling the
-          // skimmed boundary into fresh size at once.
-          let skimmed = false;
-          for (let chunk = 0; chunk < k.skimChunks && orders.length < orderCap; chunk++) {
-            const slice = fittedSlice(mint, pos.token_amount, k.skimShare);
-            if (slice <= 0n) break;
-            orders.push({ side: 'sell', mint, token_amount: slice, max_slippage_bps: 10000 });
-            skimmed = true;
+          // Beberapa potongan mikro dapat menumpang dalam satu
+          // balasan: mereka fill berurutan melawan batas reserve
+          // yang sama, sehingga laju harvest tidak terbatasi satu
+          // irisan per slot. Secara opsional ladder juga menambah
+          // lagi dalam balasan yang sama, mendaur ulang batas yang
+          // baru disendok menjadi ukuran segar seketika itu juga.
+          let harvested = false;
+          for (let chunkIndex = 0; chunkIndex < k.skimChunks && orders.length < orderCap; chunkIndex++) {
+            const harvestSlice = fittedSlice(mint, pos.token_amount, exitSliceShare(false, k));
+            if (harvestSlice <= 0n) break;
+            orders.push({ side: 'sell', mint, token_amount: harvestSlice, max_slippage_bps: 10000 });
+            harvested = true;
           }
-          if (skimmed && k.skimAndAdd < 1) continue;
+          if (harvested && k.skimAndAdd < 1) continue;
         }
 
         if (slot - ladder.lastAddSlot < k.addEverySlots || orders.length >= orderCap) continue;
@@ -322,22 +433,22 @@ export function buildBot(k: Knobs = TUNED): Bot {
         const priceNow = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
         const priceStart = t.startVirtualQuote > 0 ? (t.startVirtualQuote * LAMPORTS) / t.startVirtualTokens : priceNow;
         if (priceNow > priceStart * k.addMaxPriceMult && !endgame) continue;
-        const positionCap = equity * (isLeader ? k.leaderShare : k.followerShare);
-        if (cost >= positionCap) continue;
-        const batchCapSol = mark !== undefined
+        const positionCapSol = equity * (isLeader ? k.leaderShare : k.followerShare);
+        if (cost >= positionCapSol) continue;
+        const addBatchCapSol = mark !== undefined
           ? (Number(mark.real_quote_reserves) / LAMPORTS) * 0.01
           : Number(state.maxBuyLamports(mint)) / LAMPORTS;
-        let amount = Math.min(batchCapSol * k.addCapShare, positionCap - cost, equity * k.exposureShare - deployed);
-        if (amount > freeCash - txFee - k.cashBuffer) amount = freeCash - txFee - k.cashBuffer;
-        if (amount < 0.002) continue;
+        const wantedAddSol = Math.min(addBatchCapSol * k.addCapShare, positionCapSol - cost, equity * k.exposureShare - deployed);
+        const addAmountSol = spendableAmount(wantedAddSol, freeCash, txFee, k.cashBuffer);
+        if (addAmountSol < 0.002) continue;
         orders.push({
           side: 'buy',
           mint,
-          quote_lamports: BigInt(Math.floor(amount * LAMPORTS)),
+          quote_lamports: BigInt(Math.floor(addAmountSol * LAMPORTS)),
           max_slippage_bps: 10000,
         });
-        freeCash -= amount + txFee;
-        deployed += amount;
+        freeCash -= addAmountSol + txFee;
+        deployed += addAmountSol;
         ladder.lastAddSlot = slot;
       }
 
@@ -354,7 +465,9 @@ export function buildBot(k: Knobs = TUNED): Bot {
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10000 });
       }
 
-      // Fresh seeds, deepest reserve first among this slot's trades.
+      // Seed segar, reserve terdalam lebih dulu di antara trade
+      // slot ini, agar slot posisi yang terbatas jatuh ke kurva
+      // dengan pasokan riil paling meyakinkan.
       let openSlots = state.hello.caps.max_open_positions - state.committedPositionCount();
       const ranked = [...tradedNow].sort(
         (a, b) => (tracks.get(b)?.reserveNow ?? 0) - (tracks.get(a)?.reserveNow ?? 0),
@@ -365,29 +478,30 @@ export function buildBot(k: Knobs = TUNED): Bot {
         const curve = state.curves.get(mint);
         const t = tracks.get(mint);
         if (curve === undefined || curve.complete || t === undefined || t.bornSlot === null) continue;
-        if (slot - t.bornSlot > k.seedMaxAge) continue;
-        if (t.reserveNow < k.seedMinReserve || t.reserveNow > k.seedMaxReserve) continue;
-        if (t.buyers.size < k.seedMinBuyers || t.buyers.size > k.seedMaxBuyers) continue;
-        if (t.devBought > k.seedMaxDevBuy || t.devSold) continue;
-        const batchCapSol = Number(state.maxBuyLamports(mint)) / LAMPORTS;
-        let amount = Math.min(batchCapSol * k.seedCapShare, equity * k.exposureShare - deployed);
-        if (amount > freeCash - txFee - k.cashBuffer) amount = freeCash - txFee - k.cashBuffer;
-        if (amount < 0.002) continue;
+        const seedAgeSlots = slot - t.bornSlot;
+        if (!seedQualityOk(seedAgeSlots, t.reserveNow, t.buyers.size, t.devBought, t.devSold, k)) continue;
+        const seedBatchCapSol = Number(state.maxBuyLamports(mint)) / LAMPORTS;
+        const wantedSeedSol = Math.min(seedBatchCapSol * k.seedCapShare, equity * k.exposureShare - deployed);
+        const seedAmountSol = spendableAmount(wantedSeedSol, freeCash, txFee, k.cashBuffer);
+        if (seedAmountSol < 0.002) continue;
         orders.push({
           side: 'buy',
           mint,
-          quote_lamports: BigInt(Math.floor(amount * LAMPORTS)),
+          quote_lamports: BigInt(Math.floor(seedAmountSol * LAMPORTS)),
           max_slippage_bps: 10000,
         });
-        freeCash -= amount + txFee;
-        deployed += amount;
+        freeCash -= seedAmountSol + txFee;
+        deployed += seedAmountSol;
         openSlots -= 1;
         ladders.set(mint, { openedSlot: slot, lastAddSlot: slot, leaving: false, seedReserve: t.reserveNow });
       }
 
-      // Guardrail pacing: if finished coins lag the share of the
-      // window already elapsed, run one probe at a time on a liquid
-      // curve that has not counted yet.
+      // Pacing guardrail: bila jumlah koin yang sudah selesai
+      // tertinggal dari porsi jendela yang telah berlalu, jalankan
+      // satu probe pada satu waktu di kurva likuid yang belum
+      // terhitung, supaya target koin berbeda tercapai tanpa
+      // mengganggu modal yang bekerja di ladder utama. Probe
+      // sengaja kecil dan hanya satu yang berjalan bersamaan.
       if (probes.size < 1 && openSlots > 0 && windowStart !== null && windowNow !== null) {
         const elapsedShare = Math.min(1, (windowNow - windowStart) / k.probePaceSecs);
         if (finishedCoins.size < Math.ceil(k.probeCoins * elapsedShare)) {

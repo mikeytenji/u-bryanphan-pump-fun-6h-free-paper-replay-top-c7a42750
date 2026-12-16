@@ -43,6 +43,31 @@ same stream produce identical orders.
   across the window, keep the distinct-coin guardrail fed if the
   main ladder touches too few coins.
 
+## Why the reserve boundary matters
+
+Every sizing decision in this bot is expressed against the real
+SOL reserve a curve actually holds, not against its virtual
+reserves. The per-batch buy cap and the sell-slice clamp both
+derive from that real figure, which is why adds can run close to
+the cap batch after batch without asking the curve for liquidity
+it does not have, and why exits and harvest chunks are cut to fit
+inside 85% of the reserve before they are sent. Concentration is
+the other half of the design: instead of spreading size evenly,
+the deepest-reserve ladder is allowed to grow toward the whole of
+current equity while followers stay small, so a single curve that
+keeps confirming can compound banked profit into later size. The
+cut rules protect that concentration — a seed that fails to grow
+its reserve several-fold inside the progress window, collapses
+from its recorded peak, or goes quiet is exited in reserve-fitted
+slices rather than held in hope. Harvesting then converts a
+mature reserve into banked cash a micro-chunk at a time, leaving
+a core position riding while profit is realised. Finally, the
+probe pacing exists only for the distinct-coin guardrail: tiny
+round trips on liquid curves, spread across the window, keep the
+coin count on pace without diverting meaningful capital from the
+ladder that does the real work. A small cash buffer is held back
+at all times so transaction fees never strand an exit.
+
 ## Layout
 
 - `main.ts` — the strategy (run by the grader as `node main.ts`)
